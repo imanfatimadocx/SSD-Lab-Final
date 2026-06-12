@@ -1,0 +1,122 @@
+groups:
+  - name: safesocket_security_alerts
+    interval: 30s
+    rules:
+      # ── Authentication Alerts ──────────────────────────────────────────
+      - alert: HighLoginFailureRate
+        expr: |
+          rate(safesocket_auth_failures_total[5m]) > 10
+        for: 2m
+        labels:
+          severity: critical
+          category: authentication
+        annotations:
+          summary: "High login failure rate on SafeSocket"
+          description: "{{ $value }} login failures/sec over last 5m. Possible brute force."
+          runbook_url: "https://wiki.internal/runbooks/brute-force"
+
+      - alert: JWTTokenRejectionSpike
+        expr: |
+          rate(safesocket_jwt_rejected_total[5m]) > 5
+        for: 1m
+        labels:
+          severity: warning
+          category: authentication
+        annotations:
+          summary: "Spike in JWT rejections"
+          description: "{{ $value }} invalid JWTs/sec - possible token replay or rotation issue."
+
+      # ── Rate Limiting Alerts ───────────────────────────────────────────
+      - alert: RateLimitTriggeredFrequently
+        expr: |
+          rate(safesocket_rate_limit_hits_total[5m]) > 20
+        for: 3m
+        labels:
+          severity: warning
+          category: dos
+        annotations:
+          summary: "Rate limiter triggered frequently"
+          description: "Possible DoS attempt: {{ $value }} rate-limit hits/sec."
+
+      # ── Application Performance ────────────────────────────────────────
+      - alert: HighResponseLatency
+        expr: |
+          histogram_quantile(0.99, rate(http_request_duration_seconds_bucket[5m])) > 2
+        for: 5m
+        labels:
+          severity: warning
+          category: performance
+        annotations:
+          summary: "High p99 response latency"
+          description: "p99 latency is {{ $value }}s, exceeding 2s threshold."
+
+      - alert: SafeSocketDown
+        expr: |
+          up{job="safesocket"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          category: availability
+        annotations:
+          summary: "SafeSocket application is DOWN"
+          description: "SafeSocket instance {{ $labels.instance }} has been unreachable for 1 minute."
+
+      # ── Memory & Resource Alerts ───────────────────────────────────────
+      - alert: MemoryUsageHigh
+        expr: |
+          (container_memory_usage_bytes{pod=~"safesocket.*"} /
+           container_spec_memory_limit_bytes{pod=~"safesocket.*"}) > 0.85
+        for: 5m
+        labels:
+          severity: warning
+          category: resources
+        annotations:
+          summary: "SafeSocket memory usage > 85%"
+          description: "Pod {{ $labels.pod }} memory at {{ $value | humanizePercentage }}."
+
+      # ── Crypto / Kafka / Redis Alerts ──────────────────────────────────
+      - alert: KafkaConsumerLagHigh
+        expr: |
+          kafka_consumer_group_lag{group="safesocket-consumers"} > 1000
+        for: 5m
+        labels:
+          severity: warning
+          category: messaging
+        annotations:
+          summary: "Kafka consumer lag is high"
+          description: "Consumer lag is {{ $value }} messages. Check consumer health."
+
+      - alert: RedisConnectionFailure
+        expr: |
+          redis_connected_clients{instance=~"redis.*"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          category: sessions
+        annotations:
+          summary: "Redis has no clients - session store may be unreachable"
+          description: "Redis instance {{ $labels.instance }} has no connections."
+
+  - name: safesocket_security_events
+    rules:
+      - alert: TLSHandshakeFailures
+        expr: |
+          rate(safesocket_tls_handshake_failures_total[5m]) > 1
+        for: 2m
+        labels:
+          severity: warning
+          category: encryption
+        annotations:
+          summary: "TLS handshake failures detected"
+          description: "{{ $value }} TLS failures/sec - check cert expiry and cipher config."
+
+      - alert: PodSecurityViolation
+        expr: |
+          kyverno_policy_results_total{result="fail"} > 0
+        for: 0m
+        labels:
+          severity: critical
+          category: policy
+        annotations:
+          summary: "Kyverno policy violation detected"
+          description: "Policy {{ $labels.policy }} violated by {{ $labels.resource }}."

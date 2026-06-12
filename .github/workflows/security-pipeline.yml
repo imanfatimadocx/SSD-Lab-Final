@@ -1,0 +1,312 @@
+name: SafeSocket Security CI/CD Pipeline
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+env:
+  IMAGE_NAME: safesocket
+  IMAGE_TAG: ${{ github.sha }}
+  REGISTRY: ghcr.io/${{ github.repository_owner }}
+
+jobs:
+  # ─────────────────────────────────────────────
+  # GATE 1: Static Analysis & Secrets Scanning
+  # ─────────────────────────────────────────────
+  sast-secrets:
+    name: "Gate 1 – SAST & Secrets Scan"
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install Dependencies
+        run: npm ci --omit=dev
+
+      - name: ESLint Security Scan
+        run: |
+          npm install --save-dev eslint eslint-plugin-security
+          npx eslint . --ext .js --format json --output-file reports/eslint-report.json || true
+          npx eslint . --ext .js
+
+      - name: GitLeaks Secrets Detection
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Semgrep SAST
+        uses: returntocorp/semgrep-action@v1
+        with:
+          config: >-
+            p/security-audit
+            p/nodejs
+            p/owasp-top-ten
+        env:
+          SEMGREP_APP_TOKEN: ${{ secrets.SEMGREP_APP_TOKEN }}
+
+      - name: Upload SAST Reports
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sast-reports
+          path: reports/
+
+  # ─────────────────────────────────────────────
+  # GATE 2: Dependency & SCA Scanning
+  # ─────────────────────────────────────────────
+  dependency-scan:
+    name: "Gate 2 – Dependency / SCA Scan"
+    runs-on: ubuntu-latest
+    needs: sast-secrets
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: npm Audit
+        run: |
+          npm audit --audit-level=high --json > reports/npm-audit.json || true
+          npm audit --audit-level=high
+
+      - name: OWASP Dependency-Check
+        uses: dependency-check/Dependency-Check_Action@main
+        with:
+          project: 'SafeSocket'
+          path: '.'
+          format: 'HTML'
+          args: >
+            --failOnCVSS 7
+            --enableRetired
+
+      - name: Upload Dependency Reports
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dependency-reports
+          path: |
+            reports/npm-audit.json
+            reports/dependency-check-report.html
+
+  # ─────────────────────────────────────────────
+  # GATE 3: Container Build & Image Scan
+  # ─────────────────────────────────────────────
+  container-security:
+    name: "Gate 3 – Container Build & Trivy Scan"
+    runs-on: ubuntu-latest
+    needs: dependency-scan
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker Image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: false
+          tags: ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
+          load: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Trivy Container Scan (CRITICAL/HIGH fail)
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+          severity: 'CRITICAL,HIGH'
+          exit-code: '1'
+
+      - name: Trivy Container Scan (Full Report)
+        uses: aquasecurity/trivy-action@master
+        if: always()
+        with:
+          image-ref: ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
+          format: 'table'
+          output: 'reports/trivy-container-report.txt'
+          severity: 'CRITICAL,HIGH,MEDIUM,LOW'
+          exit-code: '0'
+
+      - name: Upload Trivy Results to GitHub Security
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: 'trivy-results.sarif'
+
+      - name: Dockle CIS Benchmark Lint
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            goodwithtech/dockle:latest \
+            --exit-code 1 \
+            --exit-level warn \
+            ${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }} | tee reports/dockle-report.txt
+
+      - name: Upload Container Security Reports
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: container-security-reports
+          path: reports/
+
+  # ─────────────────────────────────────────────
+  # GATE 4: IaC Security Scanning
+  # ─────────────────────────────────────────────
+  iac-scan:
+    name: "Gate 4 – IaC / K8s Manifest Scan"
+    runs-on: ubuntu-latest
+    needs: sast-secrets
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkov IaC Scan (Terraform + K8s)
+        uses: bridgecrewio/checkov-action@master
+        with:
+          directory: .
+          framework: terraform,kubernetes,dockerfile,helm
+          output_format: sarif
+          output_file_path: reports/checkov-results.sarif
+          soft_fail: false
+          check: CKV_K8S_*,CKV_TF_*,CKV_DOCKER_*
+
+      - name: Kubesec K8s Manifest Scan
+        run: |
+          docker run -i kubesec/kubesec:512c5e0 scan /dev/stdin < k8s/deployment-compliant.yaml \
+            > reports/kubesec-report.json
+          cat reports/kubesec-report.json | python3 -c "
+          import sys, json
+          data = json.load(sys.stdin)
+          score = data[0]['score'] if data else 0
+          print(f'Kubesec score: {score}')
+          if score < 0:
+              sys.exit(1)
+          "
+
+      - name: Helm Chart Lint
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+          helm lint helm/safesocket/ --strict
+
+      - name: Upload IaC Reports
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: iac-scan-reports
+          path: reports/
+
+  # ─────────────────────────────────────────────
+  # GATE 5: Push to Registry (all gates must pass)
+  # ─────────────────────────────────────────────
+  publish:
+    name: "Gate 5 – Push Signed Image"
+    runs-on: ubuntu-latest
+    needs: [container-security, iac-scan]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Build and Push
+        uses: docker/build-push-action@v5
+        id: build
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+
+      - name: Sign Image with Cosign
+        run: |
+          cosign sign --yes \
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
+
+  # ─────────────────────────────────────────────
+  # GATE 6: DAST (post-deploy to staging)
+  # ─────────────────────────────────────────────
+  dast:
+    name: "Gate 6 – OWASP ZAP DAST"
+    runs-on: ubuntu-latest
+    needs: publish
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deploy to Staging (minikube)
+        run: |
+          echo "Deploy to staging namespace..."
+          # kubectl apply -f k8s/ -n staging
+
+      - name: ZAP Full Scan
+        uses: zaproxy/action-full-scan@v0.9.0
+        with:
+          target: 'http://staging.safesocket.internal:30255'
+          rules_file_name: '.zap/rules.tsv'
+          cmd_options: '-a -j -m 10 -T 60'
+
+      - name: Upload ZAP Report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: zap-dast-report
+          path: report_html.html
+
+  # ─────────────────────────────────────────────
+  # GATE 7: Notify & Compliance Summary
+  # ─────────────────────────────────────────────
+  compliance-summary:
+    name: "Final – Compliance Gate Summary"
+    runs-on: ubuntu-latest
+    needs: [sast-secrets, dependency-scan, container-security, iac-scan]
+    if: always()
+    steps:
+      - name: Pipeline Summary
+        run: |
+          echo "## SafeSocket Security Pipeline Summary" >> $GITHUB_STEP_SUMMARY
+          echo "| Gate | Status |" >> $GITHUB_STEP_SUMMARY
+          echo "|------|--------|" >> $GITHUB_STEP_SUMMARY
+          echo "| SAST & Secrets | ${{ needs.sast-secrets.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Dependency Scan | ${{ needs.dependency-scan.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Container Security | ${{ needs.container-security.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| IaC Scan | ${{ needs.iac-scan.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Commit:** ${{ github.sha }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Branch:** ${{ github.ref_name }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Pipeline Run:** ${{ github.run_number }}" >> $GITHUB_STEP_SUMMARY
+
+      - name: Fail if any gate failed
+        if: |
+          needs.sast-secrets.result == 'failure' ||
+          needs.dependency-scan.result == 'failure' ||
+          needs.container-security.result == 'failure' ||
+          needs.iac-scan.result == 'failure'
+        run: |
+          echo "One or more security gates failed. Blocking deployment."
+          exit 1

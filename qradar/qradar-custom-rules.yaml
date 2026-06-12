@@ -1,0 +1,224 @@
+# SafeSocket – IBM QRadar Custom Rules & DSM Configuration
+# Member 4 – Security Operations Lead
+# Format: QRadar Rule Definition Language (pseudo-code + XML config reference)
+
+# ═══════════════════════════════════════════════════════════════
+# LOG SOURCE CONFIGURATION
+# ═══════════════════════════════════════════════════════════════
+
+# Log Source: SafeSocket Application (Custom DSM via Syslog/JSON)
+# QRadar DSM Editor > Custom Log Source Type:
+#   Name: SafeSocket-App
+#   Log Source Type: Universal DSM
+#   Protocol: Syslog (UDP 514 / TCP 601)
+#   Log Source Identifier: safesocket-*
+#   Parsing: JSON key extraction (see event mapping below)
+
+# JSON Event Property Mapping (QRadar Custom Properties):
+# ┌─────────────────────┬──────────────────────────┐
+# │ QRadar Property     │ JSON Path                │
+# ├─────────────────────┼──────────────────────────┤
+# │ Username            │ $.user                   │
+# │ Source IP           │ $.ip                     │
+# │ Event Name          │ $.event                  │
+# │ Auth Result         │ $.auth_result            │
+# │ JWT Token           │ $.jwt_sub                │
+# │ HTTP Status         │ $.status                 │
+# │ Severity            │ $.level                  │
+# │ Session ID          │ $.session_id             │
+# └─────────────────────┴──────────────────────────┘
+
+# ═══════════════════════════════════════════════════════════════
+# BUILDING BLOCKS
+# ═══════════════════════════════════════════════════════════════
+
+BB:SafeSocket_Login_Failure:
+  description: "Identifies a single SafeSocket login failure event"
+  conditions:
+    - log_source_type = "SafeSocket-App"
+    - event_name = "auth_failure" OR event_name = "login_failed"
+
+BB:SafeSocket_Admin_Login:
+  description: "Admin-role JWT token used"
+  conditions:
+    - log_source_type = "SafeSocket-App"
+    - custom_property[jwt_role] = "admin"
+    - event_name = "login_success"
+
+BB:SafeSocket_RateLimit_Hit:
+  description: "Rate limiter triggered"
+  conditions:
+    - log_source_type = "SafeSocket-App"
+    - event_name = "rate_limit_exceeded"
+    - http_status = 429
+
+BB:Falco_Critical_Alert:
+  description: "Falco runtime alert at CRITICAL priority"
+  conditions:
+    - log_source_type = "Falco"
+    - severity = "CRITICAL" OR severity = "ERROR"
+
+# ═══════════════════════════════════════════════════════════════
+# CUSTOM RULES
+# ═══════════════════════════════════════════════════════════════
+
+RULE: SafeSocket_R001_BruteForce_Detection
+  description: "Detects brute-force login attempts – same source IP, 10+ failures in 5 minutes"
+  type: Event
+  test:
+    - BB:SafeSocket_Login_Failure
+    - same source_ip
+    - minimum 10 events in 5 minutes
+  response:
+    - severity: HIGH
+    - magnitude: 7
+    - generate_offense: true
+    - offense_name: "Brute Force Login – SafeSocket"
+    - assign_to_category: "Authentication Failure"
+    - email_notification: soc@company.internal
+  notes: "MITRE T1110 – Brute Force"
+
+RULE: SafeSocket_R002_Credential_Stuffing
+  description: "Detects login failures across many distinct usernames from same IP"
+  type: Event
+  test:
+    - BB:SafeSocket_Login_Failure
+    - same source_ip
+    - minimum 5 distinct usernames in 10 minutes
+  response:
+    - severity: HIGH
+    - magnitude: 8
+    - generate_offense: true
+    - offense_name: "Credential Stuffing – SafeSocket"
+  notes: "MITRE T1110.004 – Credential Stuffing"
+
+RULE: SafeSocket_R003_After_Hours_Admin_Login
+  description: "Admin login outside business hours (UTC 22:00 – 06:00)"
+  type: Event
+  test:
+    - BB:SafeSocket_Admin_Login
+    - current_time NOT BETWEEN 06:00 AND 22:00 UTC
+  response:
+    - severity: MEDIUM
+    - magnitude: 6
+    - generate_offense: true
+    - offense_name: "After-Hours Admin Login – SafeSocket"
+    - email_notification: security-lead@company.internal
+  notes: "MITRE T1078 – Valid Accounts"
+
+RULE: SafeSocket_R004_Impossible_Travel
+  description: "Same user authenticates from two geographically distant IPs within 30 minutes"
+  type: Offense
+  test:
+    - BB:SafeSocket_Login_Failure FOLLOWED_BY login_success
+    - same username
+    - source_ip geo_distance > 500km
+    - within 30 minutes
+  response:
+    - severity: CRITICAL
+    - magnitude: 9
+    - generate_offense: true
+    - offense_name: "Impossible Travel Detected – SafeSocket"
+  notes: "MITRE T1078 – Valid Accounts (compromised credential indicator)"
+
+RULE: SafeSocket_R005_Container_Shell_Spawn
+  description: "Falco detects shell spawned inside SafeSocket container"
+  type: Event
+  test:
+    - BB:Falco_Critical_Alert
+    - rule_name contains "Shell Spawned"
+    - container_name contains "safesocket"
+  response:
+    - severity: CRITICAL
+    - magnitude: 10
+    - generate_offense: true
+    - offense_name: "Container Shell Spawn – SafeSocket"
+    - email_notification: incident-response@company.internal
+    - assign_to_category: "Malicious Code"
+  notes: "MITRE T1059.004 – Container/Unix Shell"
+
+RULE: SafeSocket_R006_DoS_RateLimit_Flood
+  description: "Sustained rate-limit hits from single IP indicating DoS"
+  type: Event
+  test:
+    - BB:SafeSocket_RateLimit_Hit
+    - same source_ip
+    - minimum 100 events in 2 minutes
+  response:
+    - severity: HIGH
+    - magnitude: 7
+    - generate_offense: true
+    - offense_name: "DoS Rate Limit Flood – SafeSocket"
+  notes: "MITRE T1498 – Network Denial of Service"
+
+RULE: SafeSocket_R007_Kyverno_Policy_Violation
+  description: "Kyverno blocks a non-compliant workload in safesocket namespace"
+  type: Event
+  test:
+    - log_source_type = "Kyverno"
+    - event_name = "PolicyViolation"
+    - namespace = "safesocket"
+  response:
+    - severity: HIGH
+    - magnitude: 6
+    - generate_offense: true
+    - offense_name: "K8s Policy Violation – SafeSocket Namespace"
+  notes: "CIS Kubernetes Benchmark compliance violation"
+
+RULE: SafeSocket_R008_Anomaly_ML_Alert
+  description: "AI/ML anomaly detector flags score > 0.85"
+  type: Event
+  test:
+    - log_source_type = "AnomalyDetector"
+    - custom_property[anomaly_score] > 0.85
+  response:
+    - severity: HIGH
+    - magnitude: 8
+    - generate_offense: true
+    - offense_name: "ML Anomaly Detected – SafeSocket"
+    - email_notification: soc@company.internal
+  notes: "Corroborates with behavioural baseline deviation"
+
+# ═══════════════════════════════════════════════════════════════
+# CORRELATION RULE: Multi-Stage Attack Chain
+# ═══════════════════════════════════════════════════════════════
+
+RULE: SafeSocket_R009_Multi_Stage_Attack_Chain
+  description: >
+    Detects a multi-stage attack: brute force followed by successful login
+    followed by Falco container anomaly – all within 15 minutes same source.
+  type: Offense (correlation)
+  test:
+    - SafeSocket_R001_BruteForce_Detection
+    - FOLLOWED_BY login_success within 10 minutes
+    - FOLLOWED_BY BB:Falco_Critical_Alert within 5 minutes
+    - same source_ip across all
+  response:
+    - severity: CRITICAL
+    - magnitude: 10
+    - generate_offense: true
+    - offense_name: "Multi-Stage Attack Chain Detected – SafeSocket"
+    - email_notification: incident-response@company.internal
+    - pagerduty_alert: true
+    - auto_block_source_ip: true  # Via QRadar Network Insights + firewall integration
+  notes: "MITRE Kill Chain: Reconnaissance → Initial Access → Execution"
+
+# ═══════════════════════════════════════════════════════════════
+# REFERENCE SETS
+# ═══════════════════════════════════════════════════════════════
+
+REFERENCE_SET: SafeSocket_Admin_Users
+  type: Set (username)
+  ttl: never
+  values: [admin, moderator]
+  usage: "Used in R003 to scope admin role detections"
+
+REFERENCE_SET: SafeSocket_Known_Good_IPs
+  type: Set (IP)
+  ttl: 30 days
+  usage: "Trusted IPs (CI/CD systems, office egress) – excluded from brute-force rules"
+
+REFERENCE_SET: SafeSocket_Blocked_IPs
+  type: Set (IP)
+  ttl: 7 days
+  usage: "Dynamic block list fed by R001, R006 auto-response. Synced to firewall via QRadar Network Insights."
