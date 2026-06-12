@@ -1,0 +1,29 @@
+﻿apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: safesocket-sa
+  namespace: safesocket
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: safesocket-role
+  namespace: safesocket
+rules:
+- apiGroups: [""]
+  resources: ["secrets"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: safesocket-rolebinding
+  namespace: safesocket
+subjects:
+- kind: ServiceAccount
+  name: safesocket-sa
+  namespace: safesocket
+roleRef:
+  kind: Role
+  name: safesocket-role
+  apiGroup: rbac.authorization.k8s.io

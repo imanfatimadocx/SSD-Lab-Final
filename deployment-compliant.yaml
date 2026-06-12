@@ -1,0 +1,31 @@
+﻿apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: safesocket
+  namespace: safesocket
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: safesocket
+  template:
+    metadata:
+      labels:
+        app: safesocket
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: safesocket
+        image: safesocket:latest
+        imagePullPolicy: Never
+        ports:
+        - containerPort: 3000
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+            - ALL

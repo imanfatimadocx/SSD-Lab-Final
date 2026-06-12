@@ -1,0 +1,46 @@
+﻿apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: enforce-nonroot-user
+spec:
+  validationFailureAction: Enforce
+  rules:
+  - name: check-run-as-non-root
+    match:
+      any:
+      - resources:
+          kinds:
+          - Pod
+          namespaces:
+          - safesocket
+    validate:
+      message: "Must run as non-root user"
+      pattern:
+        spec:
+          securityContext:
+            runAsNonRoot: true
+---
+apiVersion: kyverno.io/v1
+kind: ClusterPolicy
+metadata:
+  name: drop-all-capabilities
+spec:
+  validationFailureAction: Enforce
+  rules:
+  - name: require-capabilities-drop-all
+    match:
+      any:
+      - resources:
+          kinds:
+          - Pod
+          namespaces:
+          - safesocket
+    validate:
+      message: "Containers must drop ALL capabilities"
+      pattern:
+        spec:
+          containers:
+          - securityContext:
+              capabilities:
+                drop:
+                - ALL

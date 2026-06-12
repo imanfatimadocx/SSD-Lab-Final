@@ -1,0 +1,18 @@
+﻿replicaCount: 2
+image:
+  repository: safesocket
+  tag: latest
+  pullPolicy: IfNotPresent
+nameOverride: ""
+fullnameOverride: "safesocket"
+service:
+  type: NodePort
+  port: 3000
+  nodePort: 30255
+resources:
+  requests:
+    memory: "128Mi"
+    cpu: "100m"
+  limits:
+    memory: "256Mi"
+    cpu: "200m"

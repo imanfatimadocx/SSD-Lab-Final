@@ -1,0 +1,33 @@
+{
+  "name": "chat",
+  "version": "1.0.0",
+  "description": "Wilbertz first Socket IO app",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index_secured.js",
+    "dev": "node index_secured.js"
+  },
+  "author": "Wilbert Muza",
+  "dependencies": {
+    "bcryptjs": "^3.0.3",
+    "connect-redis": "^9.0.0",
+    "cookie-parser": "^1.4.7",
+    "dotenv": "^17.4.2",
+    "express": "^4.16.3",
+    "express-rate-limit": "^8.5.2",
+    "express-session": "^1.19.0",
+    "helmet": "^8.2.0",
+    "ioredis": "^5.11.1",
+    "ioredis-mock": "^8.13.1",
+    "jsonwebtoken": "^9.0.3",
+    "kafkajs": "^2.2.4",
+    "node-forge": "^1.4.0",
+    "selfsigned": "^5.5.0",
+    "socket.io": "^4.8.3"
+  },
+  "license": "ISC",
+  "devDependencies": {
+    "eslint": "^8.57.1",
+    "eslint-plugin-security": "^4.0.0"
+  }
+}
